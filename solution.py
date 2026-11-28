@@ -91,23 +91,17 @@ def clean_klines(rows: list[list[str]], now_ms: int) -> tuple[pd.DataFrame, Clea
     df["start"] = df["start"].astype("int64")
     df = df.sort_values("start", kind="mergesort").reset_index(drop=True)
 
-    # 2. Дубли по времени начала. На пагинации появляются регулярно, здесь быть не должны,
-    #    но защита стоит: данные в дублях идентичны, берём первое вхождение.
-    before = len(df)
-    df = df.drop_duplicates(subset="start", keep="first").reset_index(drop=True)
-    report.duplicates = before - len(df)
-
-    # 3. Числовые типы: строки из JSON приводим один раз, чтобы дальше не ловить TypeError.
+    # 2. Числовые типы: строки из JSON приводим один раз, чтобы дальше не ловить TypeError.
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # 4. Битые цены: NaN, нули, отрицательные. Такая свеча ломает EMA и делит на ноль.
+    # 3. Битые цены: NaN, нули, отрицательные. Такая свеча ломает EMA и делит на ноль.
     priced = df[["open", "high", "low", "close"]]
     bad_price_mask = priced.isna().any(axis=1) | (priced <= 0).any(axis=1)
     report.bad_prices = int(bad_price_mask.sum())
     df = df[~bad_price_mask].reset_index(drop=True)
 
-    # 5. Нарушение логики бара: high < low, high ниже max(open, close), low выше min(open, close).
+    # 4. Нарушение логики бара: high < low, high ниже max(open, close), low выше min(open, close).
     #    На споте такие бары не встречаются, но задание просит обработать, поэтому проверяем строго.
     ohlc_bad = (
         (df["high"] < df["low"])
@@ -116,6 +110,14 @@ def clean_klines(rows: list[list[str]], now_ms: int) -> tuple[pd.DataFrame, Clea
     )
     report.bad_ohlc = int(ohlc_bad.sum())
     df = df[~ohlc_bad].reset_index(drop=True)
+
+    # 5. Дубли по времени начала — только после валидации. Если дедуплицировать раньше, keep="first"
+    #    выбирает между записями, часть которых может быть битой: первая копия окажется с нулевой ценой
+    #    и уйдёт на шаге 3, а вторая, нормальная, к тому моменту уже будет отброшена как дубль.
+    #    Порядок «сначала проверка, потом дедуп» сохраняет валидную копию бара.
+    before = len(df)
+    df = df.drop_duplicates(subset="start", keep="first").reset_index(drop=True)
+    report.duplicates = before - len(df)
 
     # 6. Последняя свеча ещё формируется: её минута не закрыта. TradingView на закрытом баре
     #    и на живом показывает разные значения, поэтому незакрытый бар выбрасываем.
@@ -146,18 +148,24 @@ def pine_ema(values: pd.Series, length: int) -> pd.Series:
     Pine инициализирует серию SMA первых `length` значений и дальше идёт рекурсией
     alpha = 2 / (length + 1). Именно из-за стартового SMA первые бары отличаются от
     EMA, посчитанной с нуля на первом значении, поэтому реализация повторяет Pine.
+
+    Реализация векторизованная: массив выделяется один раз, рекурсия считается
+    в C-коде pandas через ewm(adjust=False). Сложность O(n) по времени и памяти.
+    Питоновский цикл по барам здесь не нужен: на 1-2 млн свечей он даёт тот же
+    результат, но в разы медленнее за счёт интерпретатора на каждом шаге.
     """
     alpha = 2.0 / (length + 1)
-    arr = values.to_numpy(dtype="float64")
-    out = np.full(arr.shape, np.nan, dtype="float64")
-    if len(arr) < length:
-        return pd.Series(out, index=values.index)
+    series = values.astype("float64").copy()
 
-    seed = float(np.mean(arr[:length]))
-    out[length - 1] = seed
-    for i in range(length, len(arr)):
-        out[i] = alpha * arr[i] + (1.0 - alpha) * out[i - 1]
-    return pd.Series(out, index=values.index)
+    if len(series) < length:
+        return pd.Series(np.nan, index=values.index, dtype="float64")
+
+    # Затравка: первые length-1 значений неопределены, на length-1 стоит SMA.
+    # ewm с adjust=False продолжает рекурсию от этой точки, ровно как ta.ema.
+    seed = float(np.mean(series.to_numpy()[:length]))
+    series.iloc[: length - 1] = np.nan
+    series.iloc[length - 1] = seed
+    return series.ewm(alpha=alpha, adjust=False).mean()
 
 
 def add_signals(df: pd.DataFrame, fast_len: int = FAST_LEN, slow_len: int = SLOW_LEN) -> pd.DataFrame:
